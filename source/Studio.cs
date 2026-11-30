@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -24,6 +24,8 @@ internal sealed class Studio:Form
     readonly Timer timer=new Timer{Interval=33};
     readonly ToolTip tips=new ToolTip();
     AudioClip audio; List<Tone> baseline; string sourcePath="";
+    List<PitchFrame> detectedPitches;
+    int outsideRange;
     AudioPlayback playback;
     bool busy,sync,playing,playingSource;
     TableLayoutPanel layout;
@@ -80,13 +82,19 @@ internal sealed class Studio:Form
         layout.Controls.Add(output,0,7);
         var actions=Row();foreach(var b in new[]{play,stop,copy,save})actions.Controls.Add(b);actions.Controls.Add(fast);layout.Controls.Add(actions,0,8);layout.Controls.Add(status,0,9);
         tips.SetToolTip(wave,"Drag either end of the highlighted range. Use the time boxes for millisecond precision.");
-        tips.SetToolTip(fast,"Simulate the CoCo 3 clock during PLAY preview. Off = POKE 65496,0. On = POKE 65497,0.");
+        tips.SetToolTip(fast,"Choose the CoCo 3 clock for conversion and preview. Off = POKE 65496,0. On = POKE 65497,0. With an imported listing, this changes the preview clock.");
         browse.Click+=async delegate{using(var d=new OpenFileDialog{Filter="Audio and BASIC files|*.wav;*.mp3;*.bas|Audio files|*.wav;*.mp3|PLAY listings|*.bas",Title="Open audio or an existing PLAY listing"})if(d.ShowDialog(this)==DialogResult.OK)await LoadPath(d.FileName);};
         convert.Click+=async delegate{await ConvertRange();};play.Click+=async delegate{await Audition(false);};listen.Click+=async delegate{await Audition(true);};
         stop.Click+=delegate{Stop();status.Text="Playback stopped.";};
         fast.CheckedChanged+=async delegate{
             fast.Text=fast.Checked?"High-speed POKE on (2×)":"High-speed POKE off (1×)";
-            if(playing && !playingSource)await Audition(false);
+            bool restartPreview=playing && !playingSource;
+            if(detectedPitches!=null)
+            {
+                RemapPitch();
+                UpdateOutput(stopPlayback:!playing || !playingSource);
+            }
+            if(restartPreview)await Audition(false);
         };
         copy.Click+=delegate{try{Clipboard.SetText(output.Text);status.Text="Copied the PLAY listing.";}catch(Exception ex){Error(ex);}};
         save.Click+=delegate{using(var d=new SaveFileDialog{Filter="BASIC listing|*.bas",DefaultExt="bas",AddExtension=true,FileName=Path.GetFileNameWithoutExtension(sourcePath)+"_PLAY.bas"})
@@ -106,14 +114,15 @@ internal sealed class Studio:Form
         sourceVolume.Enabled=sourceLevel.Enabled=hasAudio;
         convert.Enabled=listen.Enabled && EndSample()-StartSample()>=audio.Rate/60;
         play.Enabled=copy.Enabled=save.Enabled=hasScore && output.TextLength>0;
-        shift.Enabled=hasScore && shift.CanAdjust;speed.Enabled=gain.Enabled=hasScore;fast.Enabled=legacy.Enabled=hasScore;stop.Enabled=playing;
+        shift.Enabled=hasScore && shift.CanAdjust;speed.Enabled=gain.Enabled=hasScore;
+        fast.Enabled=hasAudio || hasScore;legacy.Enabled=hasScore;stop.Enabled=playing;
         UseWaitCursor=busy;
     }
     int StartSample(){return audio==null?0:(int)Math.Min(audio.Samples.Length,Math.Round((double)start.Value*audio.Rate));}
     int EndSample(){return audio==null?0:Math.Min(audio.Samples.Length,(int)Math.Min(int.MaxValue,Math.Round((double)end.Value*audio.Rate)));}
     void RangeChanged()
     {
-        if(sync||audio==null)return;Stop();baseline=null;output.Clear();summary.Text="";
+        if(sync||audio==null)return;Stop();baseline=null;detectedPitches=null;outsideRange=0;output.Clear();summary.Text="";
         wave.LeftEdge=StartSample()/(double)audio.Samples.Length;wave.RightEdge=EndSample()/(double)audio.Samples.Length;wave.Invalidate();
         status.Text=end.Value<=start.Value?"End must be later than start.":"Range changed. Convert the selection to update the listing.";
         EnableControls();
@@ -154,7 +163,7 @@ internal sealed class Studio:Form
             if(bas)imported=await Task.Run(()=>{listing=File.ReadAllText(path);return BasicScore.Parse(listing);});
             else newAudio=await Task.Run(()=>AudioReader.Load(path));
             if(IsDisposed)return;
-            sync=true;audio=newAudio;SetBaseline(imported);importedText=listing;sourcePath=path;filename.Text=Path.GetFileName(path);tips.SetToolTip(filename,path);
+            sync=true;audio=newAudio;detectedPitches=null;outsideRange=0;SetBaseline(imported);importedText=listing;sourcePath=path;filename.Text=Path.GetFileName(path);tips.SetToolTip(filename,path);
             legacy.Checked=false;
             foreach(Control control in times.Controls)control.Visible=control==legacy?bas:!bas;
             decimal duration=audio==null?0:Math.Ceiling((decimal)audio.Seconds*1000)/1000;
@@ -168,9 +177,16 @@ internal sealed class Studio:Form
     internal async Task ConvertRange()
     {
         Stop();busy=true;EnableControls();status.Text="Analyzing selected audio…";
-        try{int a=StartSample(),b=EndSample();var clip=audio;var score=await Task.Run(()=>Converter.Analyze(clip,a,b));
-            if(!IsDisposed){SetBaseline(score);UpdateOutput();}}
+        try{int a=StartSample(),b=EndSample();var clip=audio;var pitches=await Task.Run(()=>Converter.Analyze(clip,a,b));
+            if(!IsDisposed){detectedPitches=pitches;RemapPitch();UpdateOutput();}}
         catch(Exception ex){if(!IsDisposed)Error(ex);}finally{busy=false;if(!IsDisposed)EnableControls();}
+    }
+    void RemapPitch()
+    {
+        var notes=Converter.Quantize(detectedPitches,fast.Checked,out outsideRange);
+        sync=true;
+        try{SetBaseline(notes);}
+        finally{sync=false;}
     }
     void SetBaseline(List<Tone> notes)
     {
@@ -179,9 +195,10 @@ internal sealed class Studio:Form
         if(notes==null || !BasicScore.PitchRange(notes,out low,out high)){shift.SetLimits(0,0);return;}
         shift.SetLimits(Math.Max(-24,-low),Math.Min(24,59-high));
     }
-    void UpdateOutput()
+    void UpdateOutput(bool stopPlayback=true)
     {
-        if(baseline==null)return;Stop();
+        if(baseline==null)return;
+        if(stopPlayback)Stop();
         try{
             int clipped;var notes=BasicScore.Adjust(baseline,shift.Value,speed.Value,gain.Value,out clipped);
             output.Text=BasicScore.Format(notes);double seconds=notes.Sum(t=>(long)t.Ticks)/60.0;
@@ -191,7 +208,12 @@ internal sealed class Studio:Form
                 summary.Text+="   ·   "+BasicScore.PitchName(low);
                 if(low!=high)summary.Text+=" to "+BasicScore.PitchName(high);
             }else summary.Text+="   ·   rests only";
-            status.Text=clipped>0?String.Format("{0:N0} events reached the O1–O5 pitch limit.",clipped):"Ready to preview, copy, or save.";
+            if(outsideRange>0)
+                status.Text=String.Format("{0:N0} source ticks outside the target clock's pitch range use the closest playable note.",outsideRange);
+            else if(clipped>0)
+                status.Text=String.Format("{0:N0} events reached the O1-O5 pitch limit.",clipped);
+            else if(!playing)
+                status.Text="Ready to preview, copy, or save.";
         }catch(InvalidDataException ex){output.Clear();summary.Text="";status.Text=ex.Message;}
         EnableControls();
     }

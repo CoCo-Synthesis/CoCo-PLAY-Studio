@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -11,24 +11,41 @@ internal struct Tone
     public int Key, Volume, Ticks;
     public Tone(int key,int volume,int ticks) {Key=key;Volume=volume;Ticks=ticks;}
 }
+internal struct PitchFrame
+{
+    public readonly double Hz;
+    public readonly int Volume;
+
+    public PitchFrame(double hz,int volume) {Hz=hz;Volume=volume;}
+}
 internal static class Converter
 {
-    // Preserve ConvertWav2Play.py's calibrated note table and nearest-Hz mapping.
-    static readonly double[] Notes=Enumerable.Range(0,60).Select(i=>237*Math.Pow(3883.0/237,i/59.0)).ToArray();
-    static int Nearest(double hz)
+    static readonly double[] NormalNotes=NoteFrequencies(false);
+    static readonly double[] FastNotes=NoteFrequencies(true);
+
+    static double[] NoteFrequencies(bool fast)
     {
-        int found=Array.BinarySearch(Notes,hz);
+        return Enumerable.Range(0,60).Select(key=>Preview.Hz(key,fast)).ToArray();
+    }
+
+    static int Nearest(double[] notes,double hz)
+    {
+        int found=Array.BinarySearch(notes,hz);
         if(found>=0)return found;
         int hi=~found;
-        if(hi==0 || hi==60)return Math.Min(hi,59);
-        return hz-Notes[hi-1]<=Notes[hi]-hz?hi-1:hi;
+        if(hi==0 || hi==notes.Length)return Math.Min(hi,notes.Length-1);
+        // The midpoint in cents is the geometric mean of the two frequencies.
+        return hz*hz<=notes[hi-1]*notes[hi]?hi-1:hi;
     }
-    public static List<Tone> Analyze(AudioClip clip,int start,int end)
+
+    public static List<PitchFrame> Analyze(AudioClip clip,int start,int end)
     {
         int window=clip.Rate/60;
         int frames=(end-start)/window;
         if(frames<1)throw new InvalidDataException("Select at least one complete 1/60-second analysis window.");
-        var spectrum=new Spectrum(window);
+        var shortSpectrum=new Spectrum(window,clip.Rate);
+        int longWindow=Math.Min(4*window,end-start);
+        var longSpectrum=longWindow>window?new Spectrum(longWindow,clip.Rate):null;
         var rms=new double[frames];
         double peak=0;
         for(int f=0;f<frames;f++)
@@ -38,76 +55,160 @@ internal static class Converter
             rms[f]=Math.Sqrt(energy/window);
             peak=Math.Max(peak,rms[f]);
         }
-        var events=new List<Tone>(frames);
+
+        var pitches=new List<PitchFrame>(frames);
         for(int f=0;f<frames;f++)
         {
-            if(rms[f]<0.02){events.Add(new Tone(-1,0,1));continue;}
-            int bin=spectrum.Peak(clip.Samples,start+f*window);
-            int volume=Math.Max(1,Math.Min(31,(int)(rms[f]/peak*31)));
-            events.Add(new Tone(Nearest(bin*(double)clip.Rate/window),volume,1));
+            if(rms[f]<0.02){pitches.Add(new PitchFrame(0,0));continue;}
+            int offset=start+f*window;
+            double strongest;
+            double hz=shortSpectrum.Pitch(clip.Samples,offset,out strongest);
+            if(longSpectrum!=null && strongest<600)
+            {
+                int centered=offset-(longWindow-window)/2;
+                int extendedOffset=Math.Max(start,Math.Min(end-longWindow,centered));
+                double extendedStrongest;
+                double extendedHz=longSpectrum.Pitch(clip.Samples,extendedOffset,out extendedStrongest);
+                // The wider window resolves low notes and their harmonics. Use
+                // it only when the dominant tone still agrees with this tick.
+                if(Math.Abs(extendedStrongest-strongest)<=Math.Max(28,strongest*0.025)
+                    && shortSpectrum.HasEnergyAt(extendedHz))
+                    hz=extendedHz;
+            }
+            int volume=Math.Max(1,Math.Min(31,(int)Math.Round(rms[f]/peak*31)));
+            pitches.Add(new PitchFrame(hz,volume));
         }
-        return events;
+        return pitches;
+    }
+
+    public static List<Tone> Quantize(List<PitchFrame> pitches,bool fast,out int outsideRange)
+    {
+        double[] notes=fast?FastNotes:NormalNotes;
+        double minimum=notes[0]*Math.Sqrt(notes[0]/notes[1]);
+        int last=notes.Length-1;
+        double maximum=notes[last]*Math.Sqrt(notes[last]/notes[last-1]);
+        outsideRange=0;
+        var result=new List<Tone>();
+        foreach(PitchFrame pitch in pitches)
+        {
+            int key=pitch.Hz==0?-1:Nearest(notes,pitch.Hz);
+            if(key>=0 && (pitch.Hz<minimum || pitch.Hz>maximum))outsideRange++;
+
+            // Sustain an unchanged note or rest across ticks.
+            int tail=result.Count-1;
+            if(tail>=0 && result[tail].Key==key && result[tail].Volume==pitch.Volume)
+                result[tail]=new Tone(key,pitch.Volume,result[tail].Ticks+1);
+            else
+                result.Add(new Tone(key,pitch.Volume,1));
+        }
+        return result;
     }
 }
-// Bluestein's transform keeps exactly the same bins as numpy.fft even when
-// the input window is 735 or 800 samples rather than a power of two.
+
 internal sealed class Spectrum
 {
-    readonly Complex[] chirp,kernel,buffer;
-    readonly double[] hann;
-    public Spectrum(int n)
+    readonly Complex[] buffer,twiddles;
+    readonly int[] reversed;
+    readonly double[] hann,power;
+    readonly double binHz,resolution;
+    double peakPower;
+
+    public Spectrum(int length,int rate)
     {
-        int m=1;while(m<2*n-1)m*=2;
-        chirp=new Complex[n];hann=new double[n];kernel=new Complex[m];buffer=new Complex[m];
-        for(int i=0;i<n;i++)
-        {
-            chirp[i]=Complex.FromPolarCoordinates(1,-Math.PI*i*(double)i/n);
-            kernel[i]=Complex.Conjugate(chirp[i]);
-            if(i!=0)kernel[m-i]=kernel[i];
-            hann[i]=0.5-0.5*Math.Cos(2*Math.PI*i/(n-1));
-        }
-        FFT(kernel,false);
+        int size=1;
+        while(size<2*length)size*=2;
+        buffer=new Complex[size];
+        twiddles=new Complex[size/2];
+        reversed=new int[size];
+        hann=new double[length];
+        power=new double[size/2+1];
+        binHz=rate/(double)size;
+        resolution=rate/(double)length;
+        for(int i=1;i<size;i++)
+            reversed[i]=(reversed[i>>1]>>1)|((i&1)*(size>>1));
+        for(int i=0;i<twiddles.Length;i++)
+            twiddles[i]=Complex.FromPolarCoordinates(1,-2*Math.PI*i/size);
+        for(int i=0;i<length;i++)
+            hann[i]=0.5-0.5*Math.Cos(2*Math.PI*i/(length-1));
     }
-    public int Peak(short[] samples,int offset)
+
+    public double Pitch(short[] samples,int offset,out double strongest)
     {
+        double mean=0;
+        for(int i=0;i<hann.Length;i++)mean+=samples[offset+i];
+        mean/=hann.Length;
         Array.Clear(buffer,0,buffer.Length);
-        for(int i=0;i<chirp.Length;i++)buffer[i]=samples[offset+i]*hann[i]*chirp[i];
-        FFT(buffer,false);
-        for(int i=0;i<buffer.Length;i++)buffer[i]*=kernel[i];
-        FFT(buffer,true);
-        double largest=-1;int best=1;
-        for(int i=1;i<chirp.Length/2;i++)
+        for(int i=0;i<hann.Length;i++)
+            buffer[reversed[i]]=new Complex((samples[offset+i]-mean)*hann[i],0);
+        Transform();
+
+        int best=1;
+        for(int i=0;i<power.Length;i++)
         {
-            double power=buffer[i].Real*buffer[i].Real+buffer[i].Imaginary*buffer[i].Imaginary;
-            if(power>largest){largest=power;best=i;}
+            double real=buffer[i].Real,imaginary=buffer[i].Imaginary;
+            power[i]=real*real+imaginary*imaginary;
+            if(i>0 && power[i]>power[best])best=i;
         }
-        return best;
-    }
-    static void FFT(Complex[] a,bool inverse)
-    {
-        int n=a.Length;
-        for(int i=1,j=0;i<n;i++)
+        strongest=Frequency(best);
+        peakPower=power[best];
+
+        // A lower peak must be a distinct partial with appreciable energy.
+        // Check integer divisors of the strongest peak for the fundamental.
+        for(int harmonic=4;harmonic>=2;harmonic--)
         {
-            int bit=n>>1;while((j&bit)!=0){j^=bit;bit>>=1;}j^=bit;
-            if(i<j){var swap=a[i];a[i]=a[j];a[j]=swap;}
-        }
-        for(int span=2;span<=n;span*=2)
-        {
-            Complex step=Complex.FromPolarCoordinates(1,(inverse?2:-2)*Math.PI/span);
-            int half=span/2;
-            for(int i=0;i<n;i+=span)
+            double expected=strongest/harmonic;
+            if(expected<2.3*resolution)continue;
+            double tolerance=Math.Max(0.20*resolution,0.015*expected);
+            int first=Math.Max(1,(int)Math.Floor((expected-tolerance)/binHz));
+            int last=Math.Min(best-1,(int)Math.Ceiling((expected+tolerance)/binHz));
+            for(int i=first;i<=last;i++)
             {
-                Complex w=Complex.One;
+                if(power[i]<0.04*power[best] || power[i]<=power[i-1] || power[i]<power[i+1])continue;
+                double candidate=Frequency(i);
+                if(Math.Abs(candidate-expected)<=tolerance)return candidate;
+            }
+        }
+        return strongest;
+    }
+
+    public bool HasEnergyAt(double hz)
+    {
+        double bin=hz/binHz;
+        int lower=(int)bin;
+        int upper=Math.Min(lower+1,power.Length-1);
+        double estimated=power[lower]+(bin-lower)*(power[upper]-power[lower]);
+        return estimated>=0.04*peakPower;
+    }
+
+    double Frequency(int bin)
+    {
+        if(bin==power.Length-1)return bin*binHz;
+        double left=Math.Log(Math.Max(1e-20,power[bin-1]));
+        double center=Math.Log(Math.Max(1e-20,power[bin]));
+        double right=Math.Log(Math.Max(1e-20,power[bin+1]));
+        double curvature=left-2*center+right;
+        double delta=curvature<0?0.5*(left-right)/curvature:0;
+        return (bin+Math.Max(-0.5,Math.Min(0.5,delta)))*binHz;
+    }
+
+    void Transform()
+    {
+        for(int span=2;span<=buffer.Length;span*=2)
+        {
+            int half=span/2,step=buffer.Length/span;
+            for(int i=0;i<buffer.Length;i+=span)
+            {
                 for(int k=0;k<half;k++)
                 {
-                    Complex even=a[i+k],odd=w*a[i+k+half];
-                    a[i+k]=even+odd;a[i+k+half]=even-odd;w*=step;
+                    Complex even=buffer[i+k],odd=twiddles[k*step]*buffer[i+k+half];
+                    buffer[i+k]=even+odd;
+                    buffer[i+k+half]=even-odd;
                 }
             }
         }
-        // The inverse scale is uniform and cancels when comparing magnitudes.
     }
 }
+
 internal static class BasicScore
 {
     static readonly string[] Names={"C","D-","D","E-","E","F","G-","G","A-","A","B-","B"};
