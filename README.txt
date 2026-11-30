@@ -1,4 +1,4 @@
-﻿CoCo PLAY Studio
+CoCo PLAY Studio
 ================
 
 Extract the ZIP and double-click CoCoPlayStudio.exe. The program uses the
@@ -13,16 +13,16 @@ Converting a clip
    A gold playhead and highlight track the played portion of the waveform.
    Adjust the Source slider while listening. It starts at 100% and goes
    down to mute. Conversion reads the audio file at its recorded level.
-2. Click Convert selection. The listing uses numbered Extended Color BASIC
-   PLAY statements. Selection times apply to the decoded recording.
+2. Set High-speed POKE to match the clock your BASIC program uses. Click
+   Convert selection to generate numbered Extended Color BASIC PLAY statements.
 3. Drag a dial up or right to increase its value. For one-step changes,
    hover and scroll, or focus the dial and use the arrow keys. Double-click
    the dial (or press Home) to reset it.
 4. Preview PLAY synthesizes the current listing. The High-speed POKE
    checkbox simulates POKE 65497,0 when on and POKE 65496,0 when off.
-   Switching it during a PLAY preview restarts playback in the new mode.
-   Choose Copy BASIC or Save .BAS
-   to export the entire listing as plain ASCII text.
+   Changing the clock updates converted audio and restarts an active PLAY
+   preview. Choose Copy BASIC or Save .BAS to export the listing as plain
+   ASCII text. Run it at the same clock speed you used for conversion.
 
 Existing PLAY listings
 ----------------------
@@ -38,13 +38,19 @@ and L settings in a listing override the initial settings.
 
 Conversion and preview
 ----------------------
-The Windows port retains the original script's peak FFT detector, Hann
-window, five-octave 237-3883 Hz lookup table, 0.02 RMS silence gate, and
-volume relative to the loudest frame. WAV uses the first channel. MP3
-mixes channels. Each complete analysis window represents about 1/60 s.
-As in the script, a partial last window is omitted. For a dense mix, a
-single PLAY voice can follow only one frequency per window.
+The converter estimates pitch between FFT bins, checks for fundamentals
+below strong harmonics, and uses a wider window where it can resolve low
+notes without blurring rapid pitch changes. It maps pitches to the closest
+note in cents using the same ROM frequency model as the preview. The
+available range is roughly 65 to 1,933 Hz at 1x and 131 to 3,866 Hz at 2x.
+The app reports source ticks outside the target range.
 
+WAV uses the first channel. MP3 mixes channels. The silence gate is 0.02 RMS
+and volume is relative to the loudest frame. Each complete analysis frame
+represents about 1/60 s. A partial last frame is omitted. A single PLAY
+voice can follow one pitch per frame.
+
+Consecutive frames with the same note and volume are held together.
 The listing begins with T255L255. For multi-tick notes and rests, the
 exporter switches to T1 and sets lengths to encode their durations.
 At 100% tempo, each detected frame takes
@@ -53,17 +59,17 @@ Faster settings can skip frames to fit the 60 Hz clock. Transpose moves in
 semitones. The dial stops at the largest shift that keeps every note
 between O1 C and O5 B. A selection that uses both endpoints locks the
 dial at zero. The listing header shows the actual output pitch range.
-The high-speed POKE changes the simulated clock for those same notes.
-Volume scales the
-original dynamics. Turning volume to zero exports pauses. Adjustments
-always start from the original conversion.
+Volume scales the original dynamics. Turning volume to zero exports pauses.
+Adjustments always start from the original conversion.
 
 The preview reads the generated listing, uses the ROM delay tables, and
 approximates the stepped DAC waveform. Hardware pitch depends on CPU
 speed. Interpreter overhead and analog output can also change the result.
-The 2x option affects only the audition. Listings use CRLF line endings
-and fit within 245 characters per line. A long recording may produce a
-program larger than the target CoCo's available BASIC memory.
+The clock setting remaps converted audio. With imported BASIC it changes
+the preview clock while preserving the pitches in the listing. Exported
+listings contain PLAY statements, so set the clock in your calling program.
+Listings use CRLF line endings and fit within 245 characters per line.
+A long recording can exceed the target CoCo's available BASIC memory.
 
 Source
 ------
